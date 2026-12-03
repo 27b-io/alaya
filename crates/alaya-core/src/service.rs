@@ -110,6 +110,42 @@ pub struct SearchParams {
     pub cursor: Option<f64>,
 }
 
+impl SearchParams {
+    /// The tags to filter on, or `None` when there are none. An empty list
+    /// filters nothing, so it never reaches Qdrant as a tag condition.
+    fn tag_filter(&self) -> Option<&[String]> {
+        self.tags.as_deref().filter(|tags| !tags.is_empty())
+    }
+
+    /// Whether `m` carries any of the requested tags, or all of them with
+    /// `match_all`: the app-side twin of the Qdrant tag condition, for pools
+    /// Qdrant did not filter (graph-injected neighbours).
+    fn admits_tags(&self, m: &Memory) -> bool {
+        self.tag_filter().is_none_or(|tags| {
+            let carried = |t: &String| m.tags.contains(t);
+            if self.match_all {
+                tags.iter().all(carried)
+            } else {
+                tags.iter().any(carried)
+            }
+        })
+    }
+
+    /// The Qdrant-side filter shared by hybrid's dense and BM25 pools and by
+    /// `similar`: memory_type, tags, min_trust_score and the as_of bound on
+    /// `created_at`. Supersession stays app-side (see is_superseded).
+    fn payload_filter(&self, as_of: Option<f64>) -> PayloadFilter {
+        PayloadFilter {
+            memory_type: self.memory_type.clone(),
+            tags: self.tag_filter().map(<[String]>::to_vec),
+            tags_match_all: self.match_all,
+            min_trust_score: self.min_trust_score,
+            max_created_at: as_of,
+            ..Default::default()
+        }
+    }
+}
+
 fn default_page() -> usize {
     1
 }
@@ -1263,12 +1299,7 @@ impl MemoryService {
             100,
         );
 
-        let filter = PayloadFilter {
-            memory_type: params.memory_type.clone(),
-            min_trust_score: params.min_trust_score,
-            max_created_at: as_of,
-            ..Default::default()
-        };
+        let filter = params.payload_filter(as_of);
 
         // Stage 1: Fan-out — embed and the BM25 search (it needs no
         // embedding) run concurrently.
@@ -1324,22 +1355,23 @@ impl MemoryService {
         .instrument(tracing::info_span!("vector_search"))
         .await?;
 
-        // Drop superseded, wrong-type and below-trust memories from every
-        // candidate pool before fusion, so excluded entries consume no RRF
-        // ranks, rerank slots, or spreading-activation seeds. None of
+        // Drop superseded, wrong-type, untagged and below-trust memories from
+        // every candidate pool before fusion, so excluded entries consume no
+        // RRF ranks, rerank slots, or spreading-activation seeds. None of
         // search_by_vector and search_by_text filters supersession (see
-        // is_superseded). Both apply memory_type Qdrant-side, so wrong-type
-        // hits cannot crowd the right type out of fetch_size; checking it
-        // again here keeps one predicate for every pool, graph injection
-        // included. Both also apply min_trust_score and the as_of
+        // is_superseded). Both apply memory_type and tags Qdrant-side, so
+        // excluded hits cannot crowd admitted ones out of fetch_size;
+        // checking them again here keeps one predicate for every pool, graph
+        // injection included. Both also apply min_trust_score and the as_of
         // `created_at` bound Qdrant-side; graph neighbours rely on this check
-        // alone for memory_type, trust and the as_of bound.
+        // alone for memory_type, tags, trust and the as_of bound.
         let admits = |m: &Memory, survivors: &HashMap<String, f64>| {
             vis.shows(m, survivors)
                 && params
                     .memory_type
                     .as_ref()
                     .is_none_or(|t| m.memory_type == *t)
+                && params.admits_tags(m)
                 && params.min_trust_score.is_none_or(|min| meets_trust(m, min))
         };
         // A failed survivor lookup fails the search: a replay that guessed at
@@ -1938,16 +1970,8 @@ impl MemoryService {
 
         const MAX_SIMILAR_FETCH: usize = 5000;
 
-        // memory_type (exact match), min_trust_score (a range on the
-        // top-level provenance.trust_score) and the as_of bound on created_at
-        // are Qdrant-side filters; only superseded filtering must stay
-        // app-side.
-        let filter = PayloadFilter {
-            memory_type: params.memory_type.clone(),
-            min_trust_score: params.min_trust_score,
-            max_created_at: as_of,
-            ..Default::default()
-        };
+        // Every filter but supersession is Qdrant-side (see payload_filter).
+        let filter = params.payload_filter(as_of);
         let vis = Visibility {
             include_superseded: params.include_superseded,
             as_of,
@@ -6768,8 +6792,8 @@ mod tests {
     /// `bm25_pool` is what search_by_text returns, unfiltered, so only the
     /// service's own filter can drop a member. Counts access-count
     /// increments, so a test can see search's writes, and the calls to the
-    /// BM25 search and to get_batch. `bounds_seen` records the
-    /// `max_created_at` each vector and BM25 search was sent. search_by_tags
+    /// BM25 search and to get_batch. `filters_seen` records the
+    /// filter each vector and BM25 search was sent. search_by_tags
     /// panics: hybrid never calls it.
     /// `failing_batch` makes get_batch fail whenever it is asked for that hash.
     #[derive(Default)]
@@ -6780,7 +6804,7 @@ mod tests {
         access_increments: Rc<Cell<usize>>,
         bm25_calls: Rc<Cell<usize>>,
         batch_calls: Rc<Cell<usize>>,
-        bounds_seen: Rc<std::cell::RefCell<Vec<Option<f64>>>>,
+        filters_seen: Rc<std::cell::RefCell<Vec<Option<PayloadFilter>>>>,
         failing_batch: Option<String>,
     }
 
@@ -6835,9 +6859,7 @@ mod tests {
             _l: usize,
             f: Option<PayloadFilter>,
         ) -> Result<Vec<ScoredMemory>> {
-            self.bounds_seen
-                .borrow_mut()
-                .push(f.and_then(|f| f.max_created_at));
+            self.filters_seen.borrow_mut().push(f);
             Ok(self.search_results.clone())
         }
         async fn search_by_tags(
@@ -6855,9 +6877,7 @@ mod tests {
             f: Option<PayloadFilter>,
         ) -> Result<Vec<ScoredMemory>> {
             self.bm25_calls.set(self.bm25_calls.get() + 1);
-            self.bounds_seen
-                .borrow_mut()
-                .push(f.and_then(|f| f.max_created_at));
+            self.filters_seen.borrow_mut().push(f);
             Ok(self.bm25_pool.clone())
         }
         async fn get_all(&self, _l: usize, _o: Option<&str>) -> Result<ScrollResult> {
@@ -7038,6 +7058,27 @@ mod tests {
                 status: "ok".into(),
             })
         }
+    }
+
+    /// The `max_created_at` of each filter a mock search was sent.
+    fn bounds(seen: &std::cell::RefCell<Vec<Option<PayloadFilter>>>) -> Vec<Option<f64>> {
+        seen.borrow()
+            .iter()
+            .map(|f| f.as_ref().and_then(|f| f.max_created_at))
+            .collect()
+    }
+
+    /// The tag condition (tags, match_all) of each filter a mock search was sent.
+    fn tag_conditions(
+        seen: &std::cell::RefCell<Vec<Option<PayloadFilter>>>,
+    ) -> Vec<(Option<Vec<String>>, bool)> {
+        seen.borrow()
+            .iter()
+            .map(|f| {
+                f.as_ref()
+                    .map_or((None, false), |f| (f.tags.clone(), f.tags_match_all))
+            })
+            .collect()
     }
 
     fn make_scored_memory(hash: &str, content: &str, score: f64) -> ScoredMemory {
@@ -7453,6 +7494,139 @@ mod tests {
         assert_eq!(returned(filtered), wanted);
     }
 
+    /// With `tags` set, hybrid returns only tagged memories from every
+    /// candidate pool, any-of by default and all-of with `match_all`. Each
+    /// pool (dense, BM25, graph injection) holds one memory with both
+    /// requested tags, one with only the first, and one with neither. The
+    /// mock filters nothing, so only `admits` drops a member; the dense and
+    /// BM25 searches must also be sent the tag condition, so untagged hits
+    /// cannot fill their fetch windows in Qdrant. The unfiltered run proves
+    /// every memory reached its pool.
+    #[tokio::test(flavor = "current_thread")]
+    async fn hybrid_tags_filter_every_candidate_pool() {
+        let tagged = |hash: char, tags: &[&str]| {
+            let mut sm = make_scored_memory(&hash.to_string().repeat(64), "pool member", 0.5);
+            sm.memory.tags = tags.iter().map(|t| (*t).to_string()).collect();
+            sm
+        };
+        let both: &[&str] = &["ray-ruling", "policy"];
+        let first: &[&str] = &["ray-ruling"];
+        let neither: &[&str] = &["stability"];
+        let vector = [tagged('a', both), tagged('b', first), tagged('c', neither)];
+        let bm25 = [tagged('3', both), tagged('4', first), tagged('5', neither)];
+        let graph = [tagged('f', both), tagged('1', first), tagged('2', neither)];
+        let hashes = |pick: &dyn Fn(usize) -> bool| -> std::collections::HashSet<String> {
+            [&vector, &bm25, &graph]
+                .into_iter()
+                .flat_map(|pool| pool.iter().enumerate())
+                .filter(|(i, _)| pick(*i))
+                .map(|(_, sm)| sm.memory.content_hash.clone())
+                .collect()
+        };
+
+        let mock = MockVectorsWithInjection {
+            search_results: vector.to_vec(),
+            injectable_memories: graph
+                .iter()
+                .map(|sm| (sm.memory.content_hash.clone(), sm.memory.clone()))
+                .collect(),
+            bm25_pool: bm25.to_vec(),
+            ..Default::default()
+        };
+        let filters_seen = mock.filters_seen.clone();
+        let svc = injection_svc(
+            mock,
+            MockGraphWithActivation {
+                activation: graph
+                    .iter()
+                    .map(|sm| (sm.memory.content_hash.clone(), 0.8))
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        let requested = vec!["ray-ruling".to_string(), "policy".to_string()];
+
+        let unfiltered = svc
+            .search(search_params("stability notes"))
+            .await
+            .expect("search succeeds");
+        assert_eq!(returned_hashes(&unfiltered), hashes(&|_| true));
+        assert_eq!(
+            tag_conditions(&filters_seen),
+            [(None, false), (None, false)]
+        );
+
+        for (match_all, wanted) in [(false, hashes(&|i| i < 2)), (true, hashes(&|i| i == 0))] {
+            filters_seen.borrow_mut().clear();
+            let filtered = svc
+                .search(SearchParams {
+                    tags: Some(requested.clone()),
+                    match_all,
+                    ..search_params("stability notes")
+                })
+                .await
+                .expect("search succeeds");
+            assert_eq!(returned_hashes(&filtered), wanted, "match_all={match_all}");
+            assert_eq!(
+                tag_conditions(&filters_seen),
+                vec![(Some(requested.clone()), match_all); 2],
+                "dense and BM25 are sent the tag condition, match_all={match_all}"
+            );
+        }
+
+        // An empty list filters nothing and sends no tag condition.
+        filters_seen.borrow_mut().clear();
+        let empty = svc
+            .search(SearchParams {
+                tags: Some(vec![]),
+                ..search_params("stability notes")
+            })
+            .await
+            .expect("search succeeds");
+        assert_eq!(returned_hashes(&empty), hashes(&|_| true));
+        assert_eq!(
+            tag_conditions(&filters_seen),
+            [(None, false), (None, false)]
+        );
+    }
+
+    /// `similar` sends the tag condition to its vector search, any-of by
+    /// default and all-of with `match_all`, and none for an empty list.
+    #[tokio::test(flavor = "current_thread")]
+    async fn similar_sends_the_tag_filter_to_qdrant() {
+        let mock = MockVectorsWithInjection {
+            search_results: vec![make_scored_memory(&"a".repeat(64), "hit", 0.9)],
+            ..Default::default()
+        };
+        let filters_seen = mock.filters_seen.clone();
+        let svc = injection_svc(mock, MockGraphWithActivation::default());
+        let requested = vec!["ray-ruling".to_string(), "policy".to_string()];
+
+        for (tags, match_all, sent) in [
+            (Some(requested.clone()), false, Some(requested.clone())),
+            (Some(requested.clone()), true, Some(requested.clone())),
+            (Some(vec![]), false, None),
+            (None, false, None),
+        ] {
+            filters_seen.borrow_mut().clear();
+            svc.search(SearchParams {
+                mode: SearchMode::Similar,
+                tags,
+                match_all,
+                ..search_params("similar")
+            })
+            .await
+            .expect("search succeeds");
+            let seen = tag_conditions(&filters_seen);
+            assert!(!seen.is_empty(), "the vector search ran");
+            assert!(
+                seen.iter()
+                    .all(|c| *c == (sent.clone(), match_all && sent.is_some())),
+                "match_all={match_all}: {seen:?}"
+            );
+        }
+    }
+
     /// With `min_trust_score` set, hybrid drops below-trust memories from
     /// every non-vector pool (BM25, graph injection). BM25 hits and graph
     /// neighbours come back unfiltered, so only `admits` drops them. Each pool
@@ -7608,7 +7782,7 @@ mod tests {
             bm25_pool: vec![bm25_ok.clone(), bm25_bad.clone()],
             ..Default::default()
         };
-        let bounds_seen = mock.bounds_seen.clone();
+        let filters_seen = mock.filters_seen.clone();
         let svc = injection_svc(
             mock,
             MockGraphWithActivation {
@@ -7626,11 +7800,11 @@ mod tests {
             .expect("search succeeds");
         assert_eq!(returned_hashes(&live), everything);
         assert_eq!(
-            *bounds_seen.borrow(),
+            bounds(&filters_seen),
             [None; 2],
             "a live search sends no bound"
         );
-        bounds_seen.borrow_mut().clear();
+        filters_seen.borrow_mut().clear();
 
         let replay = svc
             .search_with(search_params("stability notes"), true, Some(AS_OF))
@@ -7639,7 +7813,7 @@ mod tests {
         assert_eq!(returned_hashes(&replay), wanted);
         // The bound reaches Qdrant on both legs (dense, BM25): `admits` alone
         // would let late memories fill each leg's fetch window first.
-        assert_eq!(*bounds_seen.borrow(), [Some(AS_OF); 2]);
+        assert_eq!(bounds(&filters_seen), [Some(AS_OF); 2]);
     }
 
     /// As of T, a superseded memory is hidden once its survivor existed (the
@@ -7906,7 +8080,7 @@ mod tests {
             search_results: vec![early.clone(), late.clone()],
             ..Default::default()
         };
-        let bounds_seen = mock.bounds_seen.clone();
+        let filters_seen = mock.filters_seen.clone();
         let svc = injection_svc(mock, MockGraphWithActivation::default());
         let params = SearchParams {
             mode: SearchMode::Similar,
@@ -7921,15 +8095,15 @@ mod tests {
             returned_hashes(&live),
             [early.memory.content_hash.clone(), late.memory.content_hash].into()
         );
-        assert_eq!(*bounds_seen.borrow(), [None]);
-        bounds_seen.borrow_mut().clear();
+        assert_eq!(bounds(&filters_seen), [None]);
+        filters_seen.borrow_mut().clear();
 
         let replay = svc
             .search_with(params, true, Some(AS_OF))
             .await
             .expect("search succeeds");
         assert_eq!(returned_hashes(&replay), [early.memory.content_hash].into());
-        assert_eq!(*bounds_seen.borrow(), [Some(AS_OF)]);
+        assert_eq!(bounds(&filters_seen), [Some(AS_OF)]);
     }
 
     /// A response echoes `as_of` when the search carried it and not
@@ -9446,7 +9620,10 @@ mod tests {
             mode,
             page: 1,
             page_size: 10,
-            tags: Some(vec!["watchdog".into()]),
+            // Tag mode requires tags; every other mode is sent none, so a
+            // fixture memory need not carry one to be visible in hybrid or
+            // similar, which filter by them.
+            tags: (mode == SearchMode::Tag).then(|| vec!["watchdog".into()]),
             match_all: false,
             k: 10,
             min_similarity: None,
@@ -12262,7 +12439,10 @@ mod tests {
             mode,
             page: 1,
             page_size: 10,
-            tags: Some(vec!["watchdog".into()]),
+            // Tag mode requires tags; every other mode is sent none, so a
+            // fixture memory need not carry one to be visible in hybrid or
+            // similar, which filter by them.
+            tags: (mode == SearchMode::Tag).then(|| vec!["watchdog".into()]),
             match_all: false,
             k: 10,
             min_similarity: None,

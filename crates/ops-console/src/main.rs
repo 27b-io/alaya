@@ -2445,12 +2445,18 @@ mod tests {
             !html.contains("not applied"),
             "default hybrid drops nothing"
         );
-        assert!(html.contains("name=\"q\"") && !html.contains("name=\"tags\""));
+        assert!(html.contains("name=\"q\"") && html.contains("name=\"tags\""));
 
         let (_, html) = get_page(&state, &cookie, "/alaya?mode=hybrid&q=x&memory_type=task").await;
         assert!(
             !html.contains("partial") && !html.contains("not applied"),
             "hybrid applies the type filter in full: {html}"
+        );
+
+        let (_, html) = get_page(&state, &cookie, "/alaya?mode=hybrid&q=y&tags=a,b").await;
+        assert!(
+            !html.contains("not applied"),
+            "hybrid applies the tag filter: {html}"
         );
 
         let (_, html) = get_page(&state, &cookie, "/alaya?mode=recent&page=3&cursor=5").await;
@@ -2471,6 +2477,7 @@ mod tests {
             base("tag"),
             base("hybrid"),
             base("hybrid"),
+            base("hybrid"),
             base("recent"),
         ];
         want[0]["memory_type"] = "note".into();
@@ -2478,7 +2485,9 @@ mod tests {
         want[2]["query"] = "hello".into();
         want[3]["query"] = "x".into();
         want[3]["memory_type"] = "task".into();
-        want[4]["cursor"] = 5.0.into();
+        want[4]["query"] = "y".into();
+        want[4]["tags"] = "a,b".into();
+        want[5]["cursor"] = 5.0.into();
         let bodies = seen.lock().unwrap().clone();
         assert_eq!(bodies, want);
         assert!(bodies.iter().all(|b| b["read_only"] == true));
