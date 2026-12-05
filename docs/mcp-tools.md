@@ -78,8 +78,8 @@ The one retrieval tool. Mode selects the algorithm.
 |:--|:--|:--|:--|
 | `query` | string | `""` | Natural-language query. Required for `hybrid` and `similar`. |
 | `mode` | enum | `hybrid` | One of `hybrid`, `scan`, `similar`, `tag`, `recent`. |
-| `tags` | string[] | | Required for `tag` mode; optional filter on others. |
-| `match_all` | bool | `false` | Tag mode: AND vs OR semantics. |
+| `tags` | string[] | | Required for `tag` mode. `hybrid` and `similar` also filter by it: only memories carrying at least one of the tags come back (all of them with `match_all`). `hybrid` applies it to every candidate pool (vector, BM25 and graph neighbours). An empty list filters nothing. `scan` and `recent` ignore it. |
+| `match_all` | bool | `false` | With `tags`, in `tag`, `hybrid` and `similar`: `true` requires every tag (AND), `false` any one of them (OR). `scan` and `recent` ignore it. |
 | `k` | int | `10` | Result cap for `scan` and `similar`. |
 | `page` | int | `1` | Pagination for `hybrid` and `tag`. |
 | `page_size` | int | `10` | |

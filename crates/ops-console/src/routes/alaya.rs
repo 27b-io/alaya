@@ -116,12 +116,12 @@ impl Mode {
     }
 
     /// Read off alaya-core's `search_hybrid` / `search_scan` /
-    /// `search_recent` / `search_tag`. Hybrid matches tags from the query's
-    /// own keywords, never from `tags`; tag mode never reads `memory_type`;
-    /// only hybrid reads the query.
+    /// `search_recent` / `search_tag`. Hybrid filters every candidate pool by
+    /// `tags`; scan and recent ignore them; tag mode never reads
+    /// `memory_type`; only hybrid reads the query.
     fn applies(self) -> Applies {
         let (query, memory_type, tags) = match self {
-            Mode::Hybrid => (true, true, false),
+            Mode::Hybrid => (true, true, true),
             Mode::Scan | Mode::Recent => (false, true, false),
             Mode::Tag => (false, false, true),
         };
@@ -2585,7 +2585,7 @@ mod tests {
     #[test]
     fn each_mode_applies_exactly_the_filters_its_server_path_reads() {
         for (mode, query, memory_type, tags) in [
-            ("hybrid", true, true, false),
+            ("hybrid", true, true, true),
             ("scan", false, true, false),
             ("recent", false, true, false),
             ("tag", false, false, true),
