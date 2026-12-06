@@ -10,7 +10,7 @@
 
 services:
   qdrant:
-    image: docker.io/qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
+    image: docker.io/qdrant/qdrant:v1.20.3@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649
     environment:
       QDRANT__STORAGE__STORAGE_PATH: /tmp/qdrant_bench
     ports: ["127.0.0.1:16333:6333"]  # loopback-only (alaya runs auth-disabled); off default 6333 so the harness's data-safety guard can fail closed
@@ -24,7 +24,7 @@ services:
       start_period: 5s
 
   falkordb:
-    image: docker.io/falkordb/falkordb:v4.22.3@sha256:725b74d400124862c9e0f318c56bfb3c55b97cd7f301d9dfe8685980fb3c8195
+    image: docker.io/falkordb/falkordb:v4.22.5@sha256:1552b1b2a03eb34dcde0a094827660fc34acb12a9cb19653afe11988fbed7ecd
     ports: ["127.0.0.1:16379:6379"]
     healthcheck:
       test: ["CMD-SHELL", "redis-cli -h localhost -p 6379 PING || exit 1"]
