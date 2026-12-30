@@ -128,12 +128,35 @@ TRANSCRIPT=$(echo "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null)
 # --- Gate: need a transcript ---
 [[ -z "$TRANSCRIPT" || ! -f "$TRANSCRIPT" ]] && exit 0
 
+# --- Gate: cooldown ---
+# Before anything opens the transcript, which can be gigabytes.
+# State is per-session — different sessions save independently
+STATE_FILE="$STATE_DIR/${SESSION_ID:-default}"
+
+LAST_SAVE_EPOCH=0
+LAST_SAVE_COUNT=0
+PARTIAL_COUNT=0 # line 3: consecutive partial-store attempts (see checkpoint logic)
+if [[ -f "$STATE_FILE" ]]; then
+    LAST_SAVE_EPOCH=$(sed -n '1p' "$STATE_FILE" 2>/dev/null || echo 0)
+    LAST_SAVE_COUNT=$(sed -n '2p' "$STATE_FILE" 2>/dev/null || echo 0)
+    PARTIAL_COUNT=$(sed -n '3p' "$STATE_FILE" 2>/dev/null || echo 0)
+    # A torn/garbage state file must degrade to "no previous save", not kill
+    # the hook with an unlogged arithmetic error under set -u.
+    [[ "$LAST_SAVE_EPOCH" =~ ^[0-9]+$ ]] || LAST_SAVE_EPOCH=0
+    [[ "$LAST_SAVE_COUNT" =~ ^[0-9]+$ ]] || LAST_SAVE_COUNT=0
+    [[ "$PARTIAL_COUNT" =~ ^[0-9]+$ ]] || PARTIAL_COUNT=0
+fi
+
+NOW_EPOCH=$(date +%s)
+ELAPSED=$((NOW_EPOCH - LAST_SAVE_EPOCH))
+[[ $ELAPSED -lt $COOLDOWN_SECS ]] && exit 0
+
 # --- Gate: skip short sessions ---
-START_ISO=$(jq -r 'select(.timestamp != null) | .timestamp' "$TRANSCRIPT" 2>/dev/null | head -1)
+# first() stops reading at the first timestamp, at the head of the transcript
+START_ISO=$(jq -rn 'first(inputs | .timestamp? | select(. != null))' "$TRANSCRIPT" 2>/dev/null)
 [[ -z "$START_ISO" ]] && exit 0
 START_EPOCH=$(_iso_to_epoch "$START_ISO")
 [[ -z "$START_EPOCH" ]] && _skip "cannot parse transcript timestamp '$START_ISO' (no working date/python3)"
-NOW_EPOCH=$(date +%s)
 DURATION=$((NOW_EPOCH - START_EPOCH))
 [[ $DURATION -lt $MIN_DURATION_SECS ]] && exit 0
 
@@ -141,6 +164,39 @@ _HOOKDIR=$(mktemp -d) || _skip "cannot create a work dir under ${TMPDIR:-/tmp}, 
 trap 'rm -rf "$_HOOKDIR"' EXIT
 PROJECT=$(basename "$(pwd)")
 BRANCH=$(git branch --show-current 2>/dev/null || echo "n/a")
+
+# --- Find what was added since the last read ---
+# $READ_FILE is apart from the save record: it moves on every read, the save
+# record only on a save. Line 1 is the byte position read up to and the running
+# counts of prompt lines and context lines, line 2 the transcript those belong
+# to. Then come the lines the context below still needs from before that
+# position, U for user text and A for assistant text. No usable file, another
+# transcript, or one now shorter than the position: read from the start.
+READ_FILE="$STATE_DIR/${SESSION_ID:-default}.read"
+END=$(($(wc -c < "$TRANSCRIPT" 2>/dev/null)))
+if { read -r POS TOTAL CTX_LINES && IFS= read -r READ_PATH; } 2>/dev/null < "$READ_FILE" \
+    && [[ "$POS $TOTAL $CTX_LINES" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ && "$READ_PATH" == "$TRANSCRIPT" && $POS -le $END ]]; then
+    sed -n '3,$s/^U//p' "$READ_FILE" > "$_HOOKDIR/context_source.txt"
+    sed -n '3,$s/^A//p' "$READ_FILE" > "$_HOOKDIR/assistant.txt"
+else
+    POS=0 TOTAL=0 CTX_LINES=0
+    : > "$_HOOKDIR/context_source.txt"
+    : > "$_HOOKDIR/assistant.txt"
+fi
+# Both extractions below read this same range, however much the transcript grows meanwhile.
+_added() { [[ $END -gt $POS ]] && tail -c +"$((POS + 1))" "$TRANSCRIPT" | head -c "$((END - POS))"; }
+# Stop at the last complete line: an entry still being written is read next time.
+if [[ $END -gt $POS && $(tail -c +"$END" "$TRANSCRIPT" | head -c 1 | wc -l) -eq 0 ]]; then
+    END=$((END - $(_added | tail -n 1 | wc -c)))
+fi
+# A range once recorded as read is never read again, so one whose read was
+# killed (out of memory) must not be recorded. 141 is SIGPIPE: head has its bytes.
+_check_read() { # <pipeline exit status...>
+    local rc
+    for rc; do
+        [[ $rc -lt 126 || $rc -eq 141 ]] || _skip "reading the session log failed (exit $rc), skipping save; the next Stop reads it again"
+    done
+}
 
 # --- Extract user messages ---
 # A prompt is a string in terminal sessions but a list of blocks in SDK/agent
@@ -155,13 +211,16 @@ BRANCH=$(git branch --show-current 2>/dev/null || echo "n/a")
 # leaks the body of a multi-line wrapper. A typed prompt that starts with < is
 # lost too, on purpose: a list of known wrapper tags would leak every new one.
 # One JSON string per prompt, so the count and the context below read the same set.
-grep '"type":"user"' "$TRANSCRIPT" \
+_added | grep '"type":"user"' \
     | jq -c 'select(.type == "user" and .isMeta != true and .isSidechain != true) | .message.content
         | if type == "string" then . else (.[]? | select(.type? == "text") | .text) end
         | strings | select(startswith("<") | not)
         | select(. != "[Request interrupted by user]" and . != "[Request interrupted by user for tool use]")' 2>/dev/null \
-    > "$_HOOKDIR/prompts.jsonl" || true
-jq -r '.' "$_HOOKDIR/prompts.jsonl" > "$_HOOKDIR/all_messages.txt" 2>/dev/null || true
+    > "$_HOOKDIR/prompts.jsonl"
+_check_read "${PIPESTATUS[@]}"
+jq -r '.' "$_HOOKDIR/prompts.jsonl" > "$_HOOKDIR/all_messages.txt" 2>/dev/null
+_check_read $?
+TOTAL=$((TOTAL + $(wc -l < "$_HOOKDIR/all_messages.txt")))
 
 # Extractor context source. A Multica issue run's only prompts are the
 # platform's per-turn template: its commands and boilerplate would fill the
@@ -205,39 +264,48 @@ jq -r '
         | select($m | length > 0)
         | (if any($l[$m[0]:$m[-1]][]; footer) then $m[0] else $m[-1] end) as $e
         | $l[6:$e - 1] | join("\n") | select(length > 0)
-    end' "$_HOOKDIR/prompts.jsonl" > "$_HOOKDIR/context_source.txt" 2>/dev/null || true
+    end' "$_HOOKDIR/prompts.jsonl" > "$_HOOKDIR/context_new.txt" 2>/dev/null
+_check_read $?
+CTX_LINES=$((CTX_LINES + $(wc -l < "$_HOOKDIR/context_new.txt")))
 
-TOTAL=$(wc -l < "$_HOOKDIR/all_messages.txt" 2>/dev/null || echo 0)
-[[ $TOTAL -eq 0 ]] && exit 0
+# --- Last assistant response (richest source of decisions/conclusions) ---
+_added | grep '"type":"assistant"' \
+    | jq -r 'select(.message.content | type == "array") | .message.content[] | select(.type == "text") | .text' 2>/dev/null \
+    | tail -60 > "$_HOOKDIR/assistant_new.txt"
+_check_read "${PIPESTATUS[@]}"
 
-# --- Gate: exchange counting + cooldown ---
-# State is per-session — different sessions save independently
-STATE_FILE="$STATE_DIR/${SESSION_ID:-default}"
-
-LAST_SAVE_EPOCH=0
-LAST_SAVE_COUNT=0
-PARTIAL_COUNT=0 # line 3: consecutive partial-store attempts (see checkpoint logic)
-if [[ -f "$STATE_FILE" ]]; then
-    LAST_SAVE_EPOCH=$(sed -n '1p' "$STATE_FILE" 2>/dev/null || echo 0)
-    LAST_SAVE_COUNT=$(sed -n '2p' "$STATE_FILE" 2>/dev/null || echo 0)
-    PARTIAL_COUNT=$(sed -n '3p' "$STATE_FILE" 2>/dev/null || echo 0)
-    # A torn/garbage state file must degrade to "no previous save", not kill
-    # the hook with an unlogged arithmetic error under set -u.
-    [[ "$LAST_SAVE_EPOCH" =~ ^[0-9]+$ ]] || LAST_SAVE_EPOCH=0
-    [[ "$LAST_SAVE_COUNT" =~ ^[0-9]+$ ]] || LAST_SAVE_COUNT=0
-    [[ "$PARTIAL_COUNT" =~ ^[0-9]+$ ]] || PARTIAL_COUNT=0
+# --- Record the read ---
+# Keep only what the context below can still use: past 15 lines of user text
+# that is the first line and the last 12, and always the last 60 of assistant
+# text. Position and text go in one file, renamed into place, so overlapping
+# runs of one session each leave a consistent pair.
+_keep_context() {
+    if [[ $CTX_LINES -le 15 ]]; then cat; else
+        cat > "$_HOOKDIR/context_all.txt" && head -1 "$_HOOKDIR/context_all.txt" && tail -12 "$_HOOKDIR/context_all.txt"
+    fi
+}
+if ! { cat "$_HOOKDIR/context_source.txt" "$_HOOKDIR/context_new.txt" | _keep_context > "$_HOOKDIR/context_kept.txt" \
+        && mv "$_HOOKDIR/context_kept.txt" "$_HOOKDIR/context_source.txt" \
+        && cat "$_HOOKDIR/assistant_new.txt" >> "$_HOOKDIR/assistant.txt" \
+        && LAST_ASSISTANT=$(tail -60 "$_HOOKDIR/assistant.txt"); }; then
+    _skip "cannot write to the work dir $_HOOKDIR, skipping save"
+fi
+if ! { printf '%s %s %s\n%s\n' "$END" "$TOTAL" "$CTX_LINES" "$TRANSCRIPT" \
+        && sed 's/^/U/' "$_HOOKDIR/context_source.txt" \
+        && tail -60 "$_HOOKDIR/assistant.txt" | sed 's/^/A/'; } > "$READ_FILE.$$" \
+    || ! mv -f "$READ_FILE.$$" "$READ_FILE"; then
+    rm -f "$READ_FILE.$$"
+    _log_failure "cannot write $READ_FILE; the next Stop reads this part of the session log again"
 fi
 
+[[ $TOTAL -eq 0 ]] && exit 0
+
+# --- Gate: exchange counting ---
 # Skip if not enough new messages since last save
 NEW_MESSAGES=$((TOTAL - LAST_SAVE_COUNT))
 [[ $NEW_MESSAGES -lt $MIN_NEW_MESSAGES ]] && exit 0
 
-# Skip if saved too recently
-ELAPSED=$((NOW_EPOCH - LAST_SAVE_EPOCH))
-[[ $ELAPSED -lt $COOLDOWN_SECS ]] && exit 0
-
 # --- Build context window: first message + recent messages ---
-CTX_LINES=$(wc -l < "$_HOOKDIR/context_source.txt" 2>/dev/null || echo 0)
 if [[ $CTX_LINES -le 15 ]]; then
     head -c 32768 "$_HOOKDIR/context_source.txt" > "$_HOOKDIR/context.txt"
 else
@@ -250,10 +318,6 @@ else
     } > "$_HOOKDIR/context.txt"
 fi
 
-# --- Last assistant response (richest source of decisions/conclusions) ---
-LAST_ASSISTANT=$(grep '"type":"assistant"' "$TRANSCRIPT" \
-    | jq -r 'select(.message.content | type == "array") | .message.content[] | select(.type == "text") | .text' 2>/dev/null \
-    | tail -60) || true
 LAST_ASSISTANT="${LAST_ASSISTANT:0:3000}"
 
 if [[ -n "$LAST_ASSISTANT" ]]; then

@@ -101,7 +101,7 @@ an env file you `source` before launching `claude`, or the top-level `"env"` key
 | `ALAYA_DEDUP_THRESHOLD` | no | `0.70` | `dedup_threshold` sent to Ālaya's store call |
 | `ALAYA_IMPORTANCE` | no | `0.7` | `metadata.importance` sent to Ālaya's store call |
 | `ALAYA_CLIENT_HOSTNAME` | no | `claude-code-hook` | `client_hostname` provenance tag |
-| `ALAYA_HOOK_STATE_DIR` | no | `~/.cache/alaya-hook` | Per-session save state, resolved-secret cache, `failures.log` |
+| `ALAYA_HOOK_STATE_DIR` | no | `~/.cache/alaya-hook` | Per-session save and read state (see below), resolved-secret cache, `failures.log` |
 | `ALAYA_SECRET_CACHE_MINUTES` | no | `720` | How long a `_CMD`-resolved secret is cached; `0` writes no cache file (see below) |
 | `ALAYA_PRECOMPACT_RECENT_LINES` | no | `500` | PreCompact: how far back to scan for a recent save |
 
@@ -133,6 +133,14 @@ unencrypted one.
 or either secret can't be resolved, the Stop hook logs one line to
 `$ALAYA_HOOK_STATE_DIR/failures.log` and exits 0 — it never surfaces an error into the session.
 Check that file first when a save doesn't happen.
+
+**Per-session state:** the Stop hook keeps two files per session under `$ALAYA_HOOK_STATE_DIR`.
+`<session-id>` records the last save, and is checked before the session log is opened, so a Stop
+inside the cooldown reads none of it. `<session-id>.read` records how far the log has been read,
+so a later Stop reads only what was added. That file also holds session text, because the
+extraction context reaches back past the last read: up to 15 lines of your prompts and the last
+60 lines of Claude's replies. Both files are readable by their owner only (`0600`). Deleting a
+`.read` file is safe: the next Stop past the cooldown reads the whole log once and writes a new one.
 
 ## Migrating from a manual `~/.claude/hooks/` setup
 
@@ -173,6 +181,18 @@ platform, and wakeups, add nothing. The save gate still counts every prompt line
 transcript to also run a smoke replay. It checks only that a non-zero message count reaches the
 extractor, not which lines those are, and it turns off the duration and message-count save gates
 so a short or still-running session counts too.
+
+```bash
+scripts/test-incremental-read.sh [other-alaya-session-save.sh]
+```
+
+Runs the real Stop hook over a session log as it grows, and after each step compares the
+extraction request, the stored memories and the save record with those of a reference run: the
+same hook reading the whole log, or the version of the hook passed as an argument. It also
+proves that the log is not opened inside the cooldown (Linux only), that the part already read is
+not read again (it is overwritten with filler between two runs), that a half-written last entry
+is read once it is whole, that a missing or garbled position, a shorter log and another log each
+cause one full read, that a read that was killed is not recorded, and that the read state is `0600`.
 
 ```bash
 scripts/test-stop-lifetime.sh
