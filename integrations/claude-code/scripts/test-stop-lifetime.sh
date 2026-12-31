@@ -49,7 +49,7 @@ tools() { # <dir> <tool...>
   for t in "${@:2}"; do p=$(command -v "$t") && ln -sf "$p" "$1/$t"; done
 }
 BASE=(bash env cat jq date mkdir rm grep head tail wc sed basename dirname git mktemp find seq
-  printf touch timeout python3 sleep kill)
+  printf touch timeout python3 sleep kill mv)
 tools "$T/path-setsid" "${BASE[@]}" setsid
 tools "$T/path-nosetsid" "${BASE[@]}"
 
