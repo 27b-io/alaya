@@ -171,24 +171,21 @@ BRANCH=$(git branch --show-current 2>/dev/null || echo "n/a")
 # counts of prompt lines and context lines, line 2 the transcript those belong
 # to. Then come the lines the context below still needs from before that
 # position, U for user text and A for assistant text. No usable file, another
-# transcript, or one now shorter than the position: read from the start.
+# transcript, or one now shorter than the position: read from the start. The
+# file is copied first, because an overlapping run can replace it at any moment.
 READ_FILE="$STATE_DIR/${SESSION_ID:-default}.read"
 END=$(($(wc -c < "$TRANSCRIPT" 2>/dev/null)))
-if { read -r POS TOTAL CTX_LINES && IFS= read -r READ_PATH; } 2>/dev/null < "$READ_FILE" \
-    && [[ "$POS $TOTAL $CTX_LINES" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ && "$READ_PATH" == "$TRANSCRIPT" && $POS -le $END ]]; then
-    sed -n '3,$s/^U//p' "$READ_FILE" > "$_HOOKDIR/context_source.txt"
-    sed -n '3,$s/^A//p' "$READ_FILE" > "$_HOOKDIR/assistant.txt"
-else
+if ! { cat "$READ_FILE" > "$_HOOKDIR/read" 2>/dev/null \
+    && { read -r POS TOTAL CTX_LINES && IFS= read -r READ_PATH; } < "$_HOOKDIR/read" \
+    && [[ "$POS $TOTAL $CTX_LINES" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ && "$READ_PATH" == "$TRANSCRIPT" && $POS -le $END ]] \
+    && sed -n '3,$s/^U//p' "$_HOOKDIR/read" > "$_HOOKDIR/context_source.txt" \
+    && sed -n '3,$s/^A//p' "$_HOOKDIR/read" > "$_HOOKDIR/assistant.txt"; }; then
     POS=0 TOTAL=0 CTX_LINES=0
     : > "$_HOOKDIR/context_source.txt"
     : > "$_HOOKDIR/assistant.txt"
 fi
 # Both extractions below read this same range, however much the transcript grows meanwhile.
 _added() { [[ $END -gt $POS ]] && tail -c +"$((POS + 1))" "$TRANSCRIPT" | head -c "$((END - POS))"; }
-# Stop at the last complete line: an entry still being written is read next time.
-if [[ $END -gt $POS && $(tail -c +"$END" "$TRANSCRIPT" | head -c 1 | wc -l) -eq 0 ]]; then
-    END=$((END - $(_added | tail -n 1 | wc -c)))
-fi
 # A range once recorded as read is never read again, so one whose read was
 # killed (out of memory) must not be recorded. 141 is SIGPIPE: head has its bytes.
 _check_read() { # <pipeline exit status...>
@@ -197,6 +194,12 @@ _check_read() { # <pipeline exit status...>
         [[ $rc -lt 126 || $rc -eq 141 ]] || _skip "reading the session log failed (exit $rc), skipping save; the next Stop reads it again"
     done
 }
+# Stop at the last complete line: an entry still being written is read next time.
+if [[ $END -gt $POS && $(tail -c +"$END" "$TRANSCRIPT" | head -c 1 | wc -l) -eq 0 ]]; then
+    PARTIAL=$(_added | tail -n 1 | wc -c)
+    _check_read $?
+    END=$((END - PARTIAL))
+fi
 
 # --- Extract user messages ---
 # A prompt is a string in terminal sessions but a list of blocks in SDK/agent

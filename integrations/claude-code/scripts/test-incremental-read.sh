@@ -36,6 +36,15 @@ esac
 STUB
 chmod +x "$T/bin/curl"
 
+# stub_tool <name> <args containing> <command> — put a <name> first on the hook's PATH that
+# runs <command> before the real tool when its arguments contain the given text
+stub_tool() {
+  printf '#!/bin/sh\ncase "$*" in *"%s"*) %s ;; esac\nexec "%s" "$@"\n' "$2" "$3" "$(PATH=/usr/bin:/bin command -v "$1")" > "$T/bin/$1"
+  chmod +x "$T/bin/$1"
+}
+# shellcheck disable=SC2016 # expands in the stub
+DIE='kill -9 $$'
+
 # hook <side> <script> [VAR=value...] — one Stop. <side> (ref or new) has its own
 # state dir and its own capture dir, which holds this run's requests only.
 hook() {
@@ -161,15 +170,29 @@ check "output is right with the read part overwritten" same
 echo "# a read that was killed is not recorded"
 reset
 users kept 1 5
-cat > "$T/bin/grep" <<'STUB'
-#!/bin/sh
-kill -9 $$
-STUB
-chmod +x "$T/bin/grep"
+stub_tool grep type "$DIE"
 hook new "$HOOK"; rm -f "$T/bin/grep"
 check "no position recorded" absent "$T/new/state/s1.read"
 check "the cause is logged" grep -q "session log" "$T/new/state/failures.log"
 step "the next Stop reads it all" '[]'
+
+echo "# the read state is used whole or not at all"
+reset
+users kept 1 20; assistant "kept answer"; hook new "$HOOK"; cp "$T/new/state/s1.read" "$T/older"
+users added 1 3; hook new "$HOOK"; mv "$T/new/state/s1.read" "$T/newer"
+cp "$T/older" "$T/new/state/s1.read"
+stub_tool sed 's/^U//p' "cp '$T/newer' '$T/new/state/s1.read'"
+step "another run replaces the state while it is loaded" '[]'
+cp "$T/older" "$T/new/state/s1.read"
+stub_tool sed 's/^U//p' "$DIE"
+step "loading the state is killed" '[]'
+rm -f "$T/bin/sed"
+printf '%s' '{"type":"user","message":{"content":"split ' >> "$LOG"
+stub_tool tail '-n 1' "$DIE"
+hook new "$HOOK"; rm -f "$T/bin/tail"
+printf 'entry"}}\n' >> "$LOG"; users after 1 3
+step "the scan for a half-written entry was killed on the run before" '[]'
+check "the completed entry was sent" grep -q "split entry" "$T/new/cap/llm.json"
 
 echo "# session text on disk is owner-only"
 check "read state is mode 600" test "$(find "$T/new/state/s1.read" -perm 600 2>/dev/null)"
