@@ -23,7 +23,7 @@ check() { # <label> <command...>
 
 # stub curl: keep every extraction request and every stored memory; the
 # extractor's answer is the content of $REPLY_FILE
-mkdir -p "$T/bin"
+mkdir -p "$T/bin" "$T/work"
 cat > "$T/bin/curl" <<'STUB'
 #!/bin/sh
 prev=; body=
@@ -45,13 +45,28 @@ stub_tool() {
 # shellcheck disable=SC2016 # expands in the stub
 DIE='kill -9 $$'
 
+# full_disk <on|off> — while on, whatever a tool writes to the hook's work dir fails as on a
+# full disk; the state dir still takes writes
+full_disk() {
+  local t real work
+  work=$(cd "$T/work" && pwd -P)
+  for t in cat cut grep head jq sed tail; do
+    if [[ "$1" == off ]]; then rm -f "$T/bin/$t"; continue; fi
+    real=$(PATH="$JQ_DIR:/usr/bin:/bin" command -v "$t")
+    # shellcheck disable=SC2016 # expands in the stub
+    printf '#!/bin/sh\ncase "$(readlink "/proc/$$/fd/1")" in "%s"/*) exec "%s" "$@" >/dev/full ;; esac\nexec "%s" "$@"\n' \
+      "$work" "$real" "$real" > "$T/bin/$t"
+    chmod +x "$T/bin/$t"
+  done
+}
+
 # hook <side> <script> [VAR=value...] — one Stop. <side> (ref or new) has its own
 # state dir and its own capture dir, which holds this run's requests only.
 hook() {
   local side="$T/$1"
   rm -rf "${side:?}/cap"; mkdir -p "$side/cap"
   printf '{"session_id":"s1","transcript_path":"%s"}' "$LOG" \
-    | (cd "$T" && env -i HOME="$side" CAP="$side/cap" REPLY_FILE="$T/reply" \
+    | (cd "$T" && env -i HOME="$side" TMPDIR="$T/work" CAP="$side/cap" REPLY_FILE="$T/reply" \
         PATH="$T/bin:$JQ_DIR:$PY_DIR:/usr/bin:/bin" ALAYA_COOLDOWN_SECS=0 \
         ALAYA_URL=http://alaya.test/store ALAYA_LLM_URL=http://llm.test/v1/chat/completions \
         ALAYA_LLM_API_KEY=k ALAYA_API_KEY=k ALAYA_HOOK_STATE_DIR="$side/state" _ALAYA_HOOK_FOREGROUND=1 \
@@ -151,7 +166,7 @@ users old 1 20; assistant "old answer"
 printf '[]' > "$T/reply"; hook new "$HOOK"
 check "no save record: the session never stored anything" absent "$T/new/state/s1"
 cp "$LOG" "$T/intact.jsonl"
-# overwrite all but the first entry in place, with the same number of bytes
+# overwrite all but the first entry in place, with the same number of bytes and a last newline
 python3 - "$LOG" <<'PY'
 import sys
 with open(sys.argv[1], "r+b") as f:
@@ -159,7 +174,7 @@ with open(sys.argv[1], "r+b") as f:
     at = f.tell()
     n = f.seek(0, 2) - at
     f.seek(at)
-    f.write(b"x" * n)
+    f.write(b"x" * (n - 1) + b"\n")
 PY
 users new 1 3; hook new "$HOOK"
 # the reference reads the same entries from a log that was never overwritten
@@ -194,28 +209,68 @@ printf 'entry"}}\n' >> "$LOG"; users after 1 3
 step "the scan for a half-written entry was killed on the run before" '[]'
 check "the completed entry was sent" grep -q "split entry" "$T/new/cap/llm.json"
 
+echo "# a write that failed is not recorded as a read"
+if [[ ! -e /dev/full ]]; then
+  echo "skip  needs /dev/full"
+else
+  reset
+  users kept 1 20; assistant "kept answer"
+  step "before the disk fills up" "$ONE"
+  cp "$T/new/state/s1.read" "$T/older"
+  users full 1 6; assistant "answer on a full disk"
+  full_disk on; hook new "$HOOK"; full_disk off
+  check "the read state is unchanged" cmp -s "$T/older" "$T/new/state/s1.read"
+  check "the cause is on record" grep -q "work dir" "$T/new/state/failures.log"
+  users after 1 6
+  step "space is back: the missed entries are sent" '[]'
+  check "an entry from the full disk was sent" grep -q "full 6" "$T/new/cap/llm.json"
+fi
+
+echo "# a log cut in place that grew past the position is read from the start"
+reset
+users cut 1 20; hook new "$HOOK"; END=$(size)
+sed -i.bak 16,20d "$LOG"; users "written after the cut, and longer than what was cut" 1 9
+check "the position is now inside an entry" test "$(tail -c +"$END" "$LOG" | head -c 1 | wc -l)" -eq 0
+rm -f "$T/new/state/s1"
+step "log cut and regrown" '[]'
+
 echo "# session text on disk is owner-only"
 check "read state is mode 600" test "$(find "$T/new/state/s1.read" -perm 600 2>/dev/null)"
 check "no temp file left behind" test "$(find "$T/new/state" -name 's1.*' | wc -l)" -eq 1
 check "nothing on stdout or stderr" test ! -s "$T/new/cap/out"
 
 echo "# inside the cooldown the log is not opened"
-# opens <command...> — how many times $LOG was opened while the command ran, in $T/opens
+# opens <command...> — how many times $LOG was opened while the command ran, in $T/opens, and
+# how many bytes it read from anywhere, in $T/opens.bytes
 opens() {
   python3 - "$LOG" "$T/opens" "$@" <<'PY'
 import ctypes, os, subprocess, sys
 IN_OPEN = 0x20
+PR_SET_CHILD_SUBREAPER = 36  # the hook's detached part is reaped here, so its reads are counted
 libc = ctypes.CDLL(None, use_errno=True)
 fd = libc.inotify_init1(os.O_NONBLOCK)
 if fd < 0 or libc.inotify_add_watch(fd, os.fsencode(sys.argv[1]), IN_OPEN) < 0:
     sys.exit("inotify failed: errno %d" % ctypes.get_errno())
+libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+def rchar():
+    with open("/proc/self/io") as f:
+        return int(f.readline().split()[1])
+before = rchar()
 subprocess.run(sys.argv[3:])
+while True:
+    try:
+        os.wait()
+    except ChildProcessError:
+        break
+read = rchar() - before
 try:
     n = len(os.read(fd, 1 << 20)) // 16  # events of a watched file carry no name: 16 bytes each
 except BlockingIOError:
     n = 0
 with open(sys.argv[2], "w") as f:
     f.write(str(n))
+with open(sys.argv[2] + ".bytes", "w") as f:
+    f.write(str(read))
 PY
 }
 if [[ "$(uname)" != Linux ]]; then
@@ -232,6 +287,18 @@ else
   opens bash -c "hook new \"\$HOOK\""
   check "control: opened past the cooldown (opened: $(cat "$T/opens"))" test "$(cat "$T/opens")" -gt 0
   check "control: sent past the cooldown" test -s "$T/new/cap/llm.json"
+
+  echo "# past the cooldown, only the added bytes are read"
+  reset; printf '[]' > "$T/reply"
+  user "a user prompt"; hook new "$HOOK"
+  python3 -c 'import json
+for i in range(24):
+    print(json.dumps({"type": "user", "timestamp": "2020-01-01T00:00:00Z", "message": {"content": [{"type": "tool_result", "content": "x" * 1000000}]}}))' >> "$LOG"
+  users big 1 5; opens bash -c "hook new \"\$HOOK\""
+  check "control: 24 MB added are read ($(($(cat "$T/opens.bytes") / 1000000)) MB)" test "$(cat "$T/opens.bytes")" -gt 24000000
+  users small 1 5; opens bash -c "hook new \"\$HOOK\""
+  check "a Stop after 5 more prompts reads none of them again ($(($(cat "$T/opens.bytes") / 1000)) KB)" test "$(cat "$T/opens.bytes")" -lt 8000000
+  check "and sends" test -s "$T/new/cap/llm.json"
 fi
 
 [[ $RC -eq 0 ]] && echo "ALL PASS: the Stop hook reads each part of the session log once"

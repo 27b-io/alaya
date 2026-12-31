@@ -168,36 +168,42 @@ BRANCH=$(git branch --show-current 2>/dev/null || echo "n/a")
 # --- Find what was added since the last read ---
 # $READ_FILE is apart from the save record: it moves on every read, the save
 # record only on a save. Line 1 is the byte position read up to and the running
-# counts of prompt lines and context lines, line 2 the transcript those belong
-# to. Then come the lines the context below still needs from before that
-# position, U for user text and A for assistant text. No usable file, another
-# transcript, or one now shorter than the position: read from the start. The
-# file is copied first, because an overlapping run can replace it at any moment.
+# count of prompt lines, line 2 the transcript those belong to. Then come the
+# lines the context below still needs from before that position, U for user text
+# and A for assistant text. Read from the start when there is no usable file, or
+# it is for another transcript, or no line ends at the position any more: Claude
+# Code can cut a transcript in place. The file is copied first, because an
+# overlapping run can replace it at any moment.
 READ_FILE="$STATE_DIR/${SESSION_ID:-default}.read"
 END=$(($(wc -c < "$TRANSCRIPT" 2>/dev/null)))
+_line_ends_at() { [[ $(tail -c +"$1" "$TRANSCRIPT" | head -c 1 | wc -l) -eq 1 ]]; }
 if ! { cat "$READ_FILE" > "$_HOOKDIR/read" 2>/dev/null \
-    && { read -r POS TOTAL CTX_LINES && IFS= read -r READ_PATH; } < "$_HOOKDIR/read" \
-    && [[ "$POS $TOTAL $CTX_LINES" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ && "$READ_PATH" == "$TRANSCRIPT" && $POS -le $END ]] \
+    && { read -r POS TOTAL && IFS= read -r READ_PATH; } < "$_HOOKDIR/read" \
+    && [[ "$POS $TOTAL" =~ ^[0-9]+\ [0-9]+$ && "$READ_PATH" == "$TRANSCRIPT" && $POS -le $END ]] \
+    && _line_ends_at "$POS" \
     && sed -n '3,$s/^U//p' "$_HOOKDIR/read" > "$_HOOKDIR/context_source.txt" \
     && sed -n '3,$s/^A//p' "$_HOOKDIR/read" > "$_HOOKDIR/assistant.txt"; }; then
-    POS=0 TOTAL=0 CTX_LINES=0
+    POS=0 TOTAL=0
     : > "$_HOOKDIR/context_source.txt"
     : > "$_HOOKDIR/assistant.txt"
 fi
 # Both extractions below read this same range, however much the transcript grows meanwhile.
 _added() { [[ $END -gt $POS ]] && tail -c +"$((POS + 1))" "$TRANSCRIPT" | head -c "$((END - POS))"; }
-# A range once recorded as read is never read again, so one whose read was
-# killed (out of memory) must not be recorded. 141 is SIGPIPE: head has its bytes.
-_check_read() { # <pipeline exit status...>
+# A range once recorded as read is never read again, so it must not be recorded
+# when a tool was killed (out of memory) or its result was not written (disk
+# full). 141 is SIGPIPE: head has its bytes. A failed write is told by the status
+# of the cat that ends each pipeline: jq exits 2 on a malformed line as well.
+_check_read() { # <pipeline exit status...>, the last one that of the final cat
     local rc
     for rc; do
         [[ $rc -lt 126 || $rc -eq 141 ]] || _skip "reading the session log failed (exit $rc), skipping save; the next Stop reads it again"
     done
+    [[ $rc -eq 0 ]] || _skip "cannot write to the work dir $_HOOKDIR, skipping save; the next Stop reads the session log again"
 }
 # Stop at the last complete line: an entry still being written is read next time.
-if [[ $END -gt $POS && $(tail -c +"$END" "$TRANSCRIPT" | head -c 1 | wc -l) -eq 0 ]]; then
+if [[ $END -gt $POS ]] && ! _line_ends_at "$END"; then
     PARTIAL=$(_added | tail -n 1 | wc -c)
-    _check_read $?
+    _check_read $? 0
     END=$((END - PARTIAL))
 fi
 
@@ -219,11 +225,11 @@ _added | grep '"type":"user"' \
         | if type == "string" then . else (.[]? | select(.type? == "text") | .text) end
         | strings | select(startswith("<") | not)
         | select(. != "[Request interrupted by user]" and . != "[Request interrupted by user for tool use]")' 2>/dev/null \
-    > "$_HOOKDIR/prompts.jsonl"
+    | cat > "$_HOOKDIR/prompts.jsonl"
 _check_read "${PIPESTATUS[@]}"
-jq -r '.' "$_HOOKDIR/prompts.jsonl" > "$_HOOKDIR/all_messages.txt" 2>/dev/null
-_check_read $?
-TOTAL=$((TOTAL + $(wc -l < "$_HOOKDIR/all_messages.txt")))
+ADDED_LINES=$(jq -r '.' "$_HOOKDIR/prompts.jsonl" 2>/dev/null | wc -l)
+_check_read $? 0
+TOTAL=$((TOTAL + ADDED_LINES))
 
 # Extractor context source. A Multica issue run's only prompts are the
 # platform's per-turn template: its commands and boilerplate would fill the
@@ -232,7 +238,7 @@ TOTAL=$((TOTAL + $(wc -l < "$_HOOKDIR/all_messages.txt")))
 # asked and no template text. Comments quoted from agents or the platform, and
 # wakeups, add nothing. A prompt whose shape is not recognised adds nothing
 # either: the request is lost, the template never leaks. Every other prompt
-# passes through unchanged. The save gate still counts all_messages.txt.
+# passes through unchanged. The save gate still counts every prompt line.
 #
 # Both boundaries are positional, because comment text can copy any template
 # line. The trigger is line 4, under "Your assigned issue ID is:" (a trigger
@@ -267,33 +273,27 @@ jq -r '
         | select($m | length > 0)
         | (if any($l[$m[0]:$m[-1]][]; footer) then $m[0] else $m[-1] end) as $e
         | $l[6:$e - 1] | join("\n") | select(length > 0)
-    end' "$_HOOKDIR/prompts.jsonl" > "$_HOOKDIR/context_new.txt" 2>/dev/null
-_check_read $?
-CTX_LINES=$((CTX_LINES + $(wc -l < "$_HOOKDIR/context_new.txt")))
+    end' "$_HOOKDIR/prompts.jsonl" 2>/dev/null | cat >> "$_HOOKDIR/context_source.txt"
+_check_read "${PIPESTATUS[@]}"
 
 # --- Last assistant response (richest source of decisions/conclusions) ---
 _added | grep '"type":"assistant"' \
     | jq -r 'select(.message.content | type == "array") | .message.content[] | select(.type == "text") | .text' 2>/dev/null \
-    | tail -60 > "$_HOOKDIR/assistant_new.txt"
+    | tail -60 | cat >> "$_HOOKDIR/assistant.txt"
 _check_read "${PIPESTATUS[@]}"
+LAST_ASSISTANT=$(tail -60 "$_HOOKDIR/assistant.txt")
 
 # --- Record the read ---
-# Keep only what the context below can still use: past 15 lines of user text
-# that is the first line and the last 12, and always the last 60 of assistant
-# text. Position and text go in one file, renamed into place, so overlapping
-# runs of one session each leave a consistent pair.
-_keep_context() {
-    if [[ $CTX_LINES -le 15 ]]; then cat; else
-        cat > "$_HOOKDIR/context_all.txt" && head -1 "$_HOOKDIR/context_all.txt" && tail -12 "$_HOOKDIR/context_all.txt"
-    fi
-}
-if ! { cat "$_HOOKDIR/context_source.txt" "$_HOOKDIR/context_new.txt" | _keep_context > "$_HOOKDIR/context_kept.txt" \
-        && mv "$_HOOKDIR/context_kept.txt" "$_HOOKDIR/context_source.txt" \
-        && cat "$_HOOKDIR/assistant_new.txt" >> "$_HOOKDIR/assistant.txt" \
-        && LAST_ASSISTANT=$(tail -60 "$_HOOKDIR/assistant.txt"); }; then
-    _skip "cannot write to the work dir $_HOOKDIR, skipping save"
-fi
-if ! { printf '%s %s %s\n%s\n' "$END" "$TOTAL" "$CTX_LINES" "$TRANSCRIPT" \
+# Keep only what the context below can still use: the first line and the last 15
+# of user text (all of it, up to 16 lines), and the last 60 of assistant text.
+# Position and text go in one file, renamed into place, so overlapping runs of
+# one session each leave a consistent pair.
+{ head -1 "$_HOOKDIR/context_source.txt"; tail -n +2 "$_HOOKDIR/context_source.txt" | tail -15; } \
+    | cat > "$_HOOKDIR/context_kept.txt"
+_check_read "${PIPESTATUS[@]}"
+mv "$_HOOKDIR/context_kept.txt" "$_HOOKDIR/context_source.txt"
+_check_read $?
+if ! { printf '%s %s\n%s\n' "$END" "$TOTAL" "$TRANSCRIPT" \
         && sed 's/^/U/' "$_HOOKDIR/context_source.txt" \
         && tail -60 "$_HOOKDIR/assistant.txt" | sed 's/^/A/'; } > "$READ_FILE.$$" \
     || ! mv -f "$READ_FILE.$$" "$READ_FILE"; then
@@ -309,6 +309,7 @@ NEW_MESSAGES=$((TOTAL - LAST_SAVE_COUNT))
 [[ $NEW_MESSAGES -lt $MIN_NEW_MESSAGES ]] && exit 0
 
 # --- Build context window: first message + recent messages ---
+CTX_LINES=$(wc -l < "$_HOOKDIR/context_source.txt" 2>/dev/null || echo 0)
 if [[ $CTX_LINES -le 15 ]]; then
     head -c 32768 "$_HOOKDIR/context_source.txt" > "$_HOOKDIR/context.txt"
 else
