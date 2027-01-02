@@ -18,7 +18,7 @@ services:
   # ── External backends ────────────────────────────────────────────
 
   falkordb:
-    image: falkordb/falkordb:v4.22.3@sha256:725b74d400124862c9e0f318c56bfb3c55b97cd7f301d9dfe8685980fb3c8195
+    image: falkordb/falkordb:6.4.1@sha256:a3eb21e98edac51416f34ef149dd7fc449d74bfe0cbfba40d46018a79e9a925d
     restart: unless-stopped
     ports:
       - "${FALKORDB_PORT:-6379}:6379"
